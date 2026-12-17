@@ -124,32 +124,52 @@ function makeSurface(spec){
     return {done:finished===total,ratio:total?finished/total:1,
       remaining:{broom:pending[0],spray:pending[1],scrub:pending[2],wiper:pending[3]}}
   }
-  function hint(tool){
+  // The geometric centre of a partly wiped area may already be clean.
+  // Anchor to an outstanding cell, never to an empty centre or a different tool.
+  const targetCache=new Array(tools.length)
+  function targets(tool){
     const t=tools.indexOf(tool)
-    if(!pending[t])return null
-    let target=-1,best=-1
+    if(!pending[t])return []
+    if(targetCache[t]&&targetCache[t].rev===finished)return targetCache[t].points
+    const result=[]
     for(const m of mats){
       if(!m.path.includes(t))continue
       let sx=0,sy=0,n=0
       for(const i of m.ids)if(m.path[steps[i]]===t){sx+=i%N;sy+=Math.floor(i/N);n++}
-      if(n<=best||!n)continue
-      best=n;sx/=n;sy/=n
-      let distance=Infinity
+      if(!n)continue
+      sx/=n;sy/=n
+      let distance=Infinity,target=-1
       for(const i of m.ids)if(m.path[steps[i]]===t){
         let d=(i%N-sx)**2+(Math.floor(i/N)-sy)**2
         if(d<distance){distance=d;target=i}
       }
+      if(target>=0)result.push({x:(target%N)*2+1,y:Math.floor(target/N)*2+1,count:n})
     }
-    return target<0?null:{x:(target%N)*2+1,y:Math.floor(target/N)*2+1}
+    result.sort((a,b)=>b.count-a.count)
+    targetCache[t]={rev:finished,points:result}
+    return result
+  }
+  function hint(tool){
+    const anchor=targets(tool)[0]
+    return anchor?{x:anchor.x,y:anchor.y}:null
   }
 
   let original=null,wet=null,suds=null,paper=null,sheet=null,buf=null,poster=null
   let dirty=true, fallback=false
   function transition(i,m){
+    scanChanged=true
     const from=steps[i],to=++steps[i]
     m.left[from]--;finished++;pending[m.path[from]]--
     if(to<m.path.length)pending[m.path[to]]++
-    if(buf)update(i)
+    if(buf){
+      update(i)
+      // Lift the last flecks of the same pass out of the background. Refresh
+      // them once per patch, rather than reprocessing the whole plate per frame.
+      if(m.left[from]===Math.floor(m.ids.length*.2)){
+        for(const j of m.ids)if(steps[j]===from)update(j)
+      }
+      dirty=true
+    }
   }
   function stroke(x,y,tool,radius=27){
     const t=tools.indexOf(tool)
@@ -201,57 +221,72 @@ function makeSurface(spec){
       const edge=clamp(d*14),rim=1-edge
       const lt=clamp((height[i+N]||0)*9+(height[i+1]||0)*3)
       const dk=clamp((height[i-N]||0)*9+(height[i-1]||0)*3)
-      const facet=lt-dk,thick=clamp(.35+d*1.8)
+      const facet=lt-dk
       const swirls=noise(x/22,y/16),haze=noise(x/9,y/7),grain=hash(x,y)
       const luma=swirls*40+haze*26+grain*10-38
       const wide=Math.sin(y*.23+x*.04+swirls*8)
-      const bokeh=noise(x/34,y/29)
-      const warpX=Math.sin(y*.075)*3.1+Math.sin(x*.028)*2.7
-      const warpY=Math.sin(x*.103)*2.6+Math.cos(y*.046)*2.1
+      const sediment=noise(x/4,y/4)-.5
+      const warpX=Math.sin(y*.075)*2.2+Math.sin(x*.028)*3.8
+      const warpY=Math.sin(x*.103)*2.0+Math.cos(y*.046)*3.7
       for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){
         const X=x+dx,Y=y+dy,k=Y*W+X, fleck=hash(X+73,Y+81)
         // Unequal clusters of circular soap bubbles, oil blisters and dew.
         const neighbour=i+(dx?1:-1),row=dy?N:-N
         const alpha=.52+(owner[neighbour]===owner[i] ? .2 : 0)+(owner[i+row]===owner[i] ? .2 : 0)+(owner[neighbour+row]===owner[i] ? .08 : 0)
         const bx=Math.floor((X+warpX)/14),by=Math.floor((Y+warpY)/14),rv=hash(bx+211,by)
-        const rad=1+rv*4.5, j=12-2*rad
+        const rad=1+rv*rv*4.6, j=12-2*rad
         const px=X+warpX-bx*14-(1+rad+j*hash(bx,by)), py=Y+warpY-by*14-(1+rad+j*hash(bx,by+31))
-        const dist=Math.sqrt(px*px+py*py)
-        const circle=dist<rad, shine=circle&&(px+py)<-rad*.67
-        const ring=circle&&dist>rad-1.2
+        const dist=Math.sqrt(px*px+py*py),z=dist/rad
+        const inside=clamp(rad+.25-dist),ring=clamp(1-Math.abs(dist-rad)*1.48)
+        const hi=clamp(1-((px/rad+.33)**2+(py/rad+.38)**2)*6)
+        const arc=clamp(1-((px/rad-.4)**2+(py/rad-.42)**2)*7)
         const u=k*4
         const R=base?base[u]:176,G=base?base[u+1]:151,B=base?base[u+2]:125
         const light=(R*.28+G*.58+B*.14)/255
+        const shadow=clamp(1.25-light*2.1)
         const fiber=hash(X,Y+931)-.5
-        const breakup=noise(X/5,Y/4)*.6+noise(X/16,Y/12)*.4
-        const coverage=alpha*(.24+.76*clamp((d+breakup*.22-.105)*3.4))
-        const glaze=coverage*(.66+.49*breakup)
-        const glitter=shine?115:ring?-37:circle?20:0
-        const v=luma*.55+fiber*31+facet*29
-        const reflect=Math.pow(Math.max(0,Math.sin(X*.056+Y*.032+swirls*.8)),8)
-        const dew=glitter+reflect*56+facet*38
+        const breakup=noise(X/5,Y/4)*.6+haze*.4
+        // Feather the broad perimeter without losing the tiny flecks used for scoring.
+        const coverage=(.08+.92*alpha)*(.54+.46*clamp(d*5.5+breakup-.43))
+        const glaze=coverage*(.80+.34*breakup)
+        const highlight=182*hi+67*arc, bead=highlight+inside*(18-30*z)-ring*51
+        const reflective=Math.sin(X*.073+Y*.049+swirls*.62)
+        const glint=clamp((reflective-.84)*6.25)
+        const lightEdge=facet*57+rim*(shadow*72-31)
+        const reflected=(light-.5)*36
         if(m.kind==='water'||m.kind==='grease'||m.kind==='paint'){
-          wet[k]=rgba(R*.46+19+dew,G*.53+95+dew,B*.42+142+dew,glaze*(92+Math.abs(glitter)+reflect*48+rim*48))
+          // Blue glaze and refractive edges stay legible on pale windows and dark floors.
+          const dew=bead+glint*69+lightEdge+luma*.41
+          const blue=rim*29
+          wet[k]=rgba(9+R*.17+dew,136+G*.22+dew-blue,214+B*.13+dew*.65-blue,
+            glaze*(152+Math.abs(bead)+glint*29+rim*56))
         }
         if(m.kind==='mud'||m.kind==='grease'){
-          let foam=glitter+wide*8+v*.3
-          suds[k]=rgba(152+light*76+foam,194+light*58+foam,208+light*52+foam,glaze*(159+Math.abs(glitter)+rim*25))
+          const foam=bead+wide*5+facet*48+luma*.51+fiber*8
+          suds[k]=rgba(205+light*18+foam,236+light*14+foam,239+light*15+foam,
+            glaze*(214+Math.abs(bead)+rim*30))
         }
         if(m.kind==='dust'){
-          let ash=light*67+v+(fleck<.055?-59:fleck>.96?56:0)
-          original[k]=rgba(73+ash,65+ash,55+ash,glaze*(105+47*haze+50*Math.abs(fiber)))
+          const grit=fleck<.024?-44:fleck>.973?49:0
+          const ash=shadow*24+luma*1.33+grain*10+fiber*32+lightEdge+grit+sediment*26+reflected*.58
+          original[k]=rgba(119+ash,111+ash,104+ash,glaze*(169+haze*33+Math.abs(grit)))
         }else if(m.kind==='mud'){
-          const earth=v+wide*6+light*23+(fleck>.94?28:0)
-          original[k]=rgba(R*.23+38+earth,G*.16+21+earth*.7,B*.12+10+earth*.43,glaze*(179+47*haze+23*rim))
+          const crust=clamp(1-Math.abs(d-.115+sediment*.042)*15)
+          const earth=luma+wide*6+lightEdge+fiber*24+shadow*45+crust*44+(fleck>.97?37:0)
+          original[k]=rgba(R*.21+70+earth,G*.15+25+earth*.73,B*.06+7+earth*.43,glaze*(208+31*haze+22*rim))
         }else if(m.kind==='grease'){
-          const oil=v+wide*9+(rv>.56?glitter:0)+reflect*28
-          original[k]=rgba(68+R*.58+oil,G*.38+30+oil,B*.14+5+oil*.55,glaze*(144+rim*39+Math.abs(glitter)*.5))
+          const oil=luma*.9+wide*10+lightEdge+bead*.83+glint*48+fiber*8+reflected*.36
+          original[k]=rgba(164+R*.25+oil,74+G*.23+oil,6+B*.07+oil*.65,glaze*(186+rim*40+Math.abs(bead)*.65))
         }else if(m.kind==='paint'){
-          const pigment=v+Math.sin(X*.36-Y*.82+swirls*3)*12
-          original[k]=rgba(75+R*.32+pigment,28+G*.27+pigment,90+light*82+pigment,glaze*(159+45*haze))
+          const pigment=luma*.77+lightEdge+fiber*17+Math.sin(X*.36-Y*.82+swirls*3)*10+reflected*.71
+          original[k]=rgba(106+R*.15+pigment,43+G*.12+pigment,183+light*30+pigment,glaze*(179+33*haze+rim*24))
         }else original[k]=wet[k]
       }
     }
+  }
+  function residual(pixel){
+    if(little)return (pixel>>>24)<190?(pixel&0xffffff)|0xbe000000:pixel
+    return (pixel&255)<190?(pixel&0xffffff00)|190:pixel
   }
   function update(i){
     const m=mats[owner[i]-1],s=steps[i],t=m.path[s]
@@ -259,6 +294,10 @@ function makeSurface(spec){
     const k=Math.floor(i/N)*2*W+i%N*2
     if(!source){buf[k]=buf[k+1]=buf[k+W]=buf[k+W+1]=0;return}
     buf[k]=source[k];buf[k+1]=source[k+1];buf[k+W]=source[k+W];buf[k+W+1]=source[k+W+1]
+    if(m.left[s]<=m.ids.length*.2){
+      buf[k]=residual(buf[k]);buf[k+1]=residual(buf[k+1])
+      buf[k+W]=residual(buf[k+W]);buf[k+W+1]=residual(buf[k+W+1])
+    }
   }
   function draw(ctx,before=false){
     if(!before&&finished===total)return
@@ -289,22 +328,56 @@ function makeSurface(spec){
       }catch(_){fallback=true}
     }
     // Some client runtimes expose only a subset of the Canvas data API.
-    const palette={dust:'#a3968a',mud:'#7a482d',grease:'#df871e',paint:'#8651d4',water:'#60cfe9'}
+    const palette={dust:'#918580',mud:'#673215',grease:'#dc7b0e',paint:'#8851c8',water:'#299cdd'}
     ctx.save()
     for(const i of active){
       const m=mats[owner[i]-1],s=before?0:steps[i],t=m.path[s]
       if(t===undefined)continue
       ctx.fillStyle=!s?palette[m.kind]:t===2?'#e2faff':palette.water
-      ctx.globalAlpha=(.25+.38*hash(i,0))*(.4+.6*clamp(height[i]*4))
+      ctx.globalAlpha=(.67+.27*hash(i,0))*(.72+.28*clamp(height[i]*6))
       ctx.fillRect(i%N*2,Math.floor(i/N)*2,2,2)
     }
     ctx.restore()
   }
   let memento=null
-  return {draw,stroke,progress,dump,hint}
+
+  let scanChanged=true,scanImage=null,scanKey='',scanPixels,scanCtx
+  function light(ctx,tool,all){
+    // The luminance contrast layer is independent of the original room and of the saved mask.
+    const selected=tools.indexOf(tool),key=tool+all
+    if(scanImage!==false){
+      try{
+        if(!scanImage){
+          scanImage=api?api.createCanvas():document.createElement('canvas')
+          scanImage.width=scanImage.height=N
+          scanCtx=scanImage.getContext('2d')
+          scanPixels=scanCtx.createImageData(N,N)
+        }
+        if(scanChanged||key!==scanKey){
+          const data=scanPixels.data
+          data.fill(0)
+          const colors=[[255,217,66],[76,237,255],[255,127,234],[122,181,255]]
+          for(const i of active){
+            const t=mats[owner[i]-1].path[steps[i]]
+            if(t===undefined||(!all&&t!==selected))continue
+            const rgb=t===selected?[255,222,49]:colors[t],k=4*i
+            data[k]=rgb[0];data[k+1]=rgb[1];data[k+2]=rgb[2]
+            data[k+3]=t===selected?205:148
+          }
+          scanCtx.putImageData(scanPixels,0,0)
+          scanKey=key;scanChanged=false
+        }
+        ctx.fillStyle=all?'rgba(8,23,39,.50)':'rgba(8,23,39,.20)'
+        ctx.fillRect(0,0,W,W);ctx.drawImage(scanImage,0,0,W,W)
+      }catch(e){scanImage=false}
+    }
+  }
+  function uncovered(id){
+    const m=mats[id]
+    return !m||!m.left[m.path.length-1]
+  }
+  return {draw,stroke,progress,dump,hint,targets,light,uncovered}
 }
-
-
 
 // Scene-specific close-ups. Positions are in room coordinates and independent of device scale.
 function makeCraft({type,seed=1,difficulty=1,saved}){
@@ -626,7 +699,565 @@ function makeCraft({type,seed=1,difficulty=1,saved}){
  return {draw,down,move,up,progress,hint,dump:()=>({type,tracks})}
 }
 
+// Short environmental actions are anchored to the original artwork.
+function makeIncident({level,seed=0,saved}){
+ const TAU=Math.PI*2,van='#fff6cd',tea='#06695c',gold='#ffbc3e',brown='#854124'
+ const seq=n=>Array.from({length:n},(_,i)=>i),cap=(a,l,h)=>Math.min(h,Math.max(l,a))
+ const route=(name,help,id,...p)=>({name,help,id,list:[p]})
+ const drag=(name,help,id,end,...points)=>({name,help,id,list:points.map(p=>[p,end]),end})
+ const wheel=(name,help,id,x,y,r=35)=>({name,help,id,x,y,r,list:[seq(10).map(i=>[x+r*Math.sin(i*.46),y-r*Math.cos(i*.46)])]})
+ const web=(x,y)=>route('掸掉蛛网','沿亮点左右划，掸掉整片蛛网','web',[x-38,y-29],[x+38,y-29],[x-38,y+4],[x+38,y+4],[x-38,y+32],[x+38,y+32])
+ const pair=[
+  [route('拉开窗帘','抓住黄色帘扣，向左拉开窗帘','curtain',[230,129],[70,129]),web(166,113)],
+  [wheel('关掉炉火','按住红色旋钮上的亮点，顺时针旋转','stove',320,203,29),drag('盖好汤锅','把锅盖拖回冒热气的汤锅上','lid',[350,138],[130,242])],
+  [drag('接住漏雨','把水桶挪到滴水处的地毯上','pail',[194,302],[70,310]),drag('补好天窗','把备用玻璃嵌进屋顶的裂口','pane',[194,62],[300,264])],
+  [route('拉亮星灯','按住绳坠向下拉，点亮阁楼','cord',[117,132],[117,251]),web(77,169)],
+  [drag('装好脏衣','把带泥点的衣物放进左边藤筐','linen',[154,225],[207,340],[320,312],[246,299]),wheel('启动洗衣机','顺时针转动洗衣机的金色旋钮','washer',280,158,31)],
+  [route('扫走刨花','把刨花从左往右扫进簸箕','chips',[41,255],[322,255]),wheel('锁紧台钳','沿圆圈顺时针拧紧台钳','vise',328,299,32)],
+  [wheel('关紧龙头','按住蓝色阀门，顺时针拧紧','tap',225,164,32),route('拔开浴缸塞','抓住软木塞，向上拖出积水','plug',[186,207],[186,81])],
+  [drag('找回书页','把散页拖到茶几上的书里','paper',[70,198],[194,310],[317,272],[254,167]),route('合上旧书','从书页右缘向左翻，合上书本','book',[157,196],[48,196])],
+  [drag('摘掉枯叶','将三片枯叶拖进地上的纸袋','leaf',[140,315],[42,152],[116,198],[256,117]),drag('浇灌郁金香','把水壶移到左边的郁金香上方','can',[78,129],[269,283])],
+  [route('收起遮阳布','抓住遮阳布下沿，向上卷起','shade',[176,192],[176,62]),route('关好冷柜','抓住柜门把手，向右合上玻璃门','counter',[47,166],[198,166])],
+  [wheel('锁紧舷窗','顺时针转动舷窗把手，挡住海风','port',193,120,39),route('铺平海图','将卷起的海图从左向右展开','chart',[70,262],[292,262])],
+  [drag('装入灯芯','把两枚发光晶片依次装入塔灯','prism',[341,60],[97,321],[253,296]),wheel('校准灯塔','顺时针转动黄铜手轮，让光束对准海面','beacon',222,249,33)]
+ ][level]
+ let step=saved?.level===level?saved.step:0,n=saved?.level===level?saved.n:0,k=saved?.level===level?saved.k||0:0
+ let webTravel=0,grip=false,px=0,py=0,boost=0,fx=[]
+ const curr=()=>pair[Math.min(step,1)],path=()=>curr().list[n]
+ const dist=(x,y,p)=>Math.hypot(x-p[0],y-p[1])
+ const tick=()=>typeof time==='number'?time:0
+ const perc=()=>step===2?1:(n+k/(path().length-1))/curr().list.length
+ function progress(){
+  let a=curr(),size=a.list.length===1?a.list[0].length-1:a.list.length
+  return {title:a.name,help:a.help,count:Math.floor(perc()*size)+'/'+size,step:Math.min(step,1),steps:pair.map(x=>x.name),done:step===2,ratio:step===2?1:(step+perc())/2}
+ }
+ function hint(){boost=tick()+170}
+ function down(x,y){
+  if(grip||step===2)return
+  const t=curr(),p=path()
+  if(t.end){
+   let nearest=38,sel=-1
+   for(let i=n;i<t.list.length;i++){
+    const d=dist(x,y,t.list[i][0]);if(d<nearest){sel=i;nearest=d}
+   }
+   if(sel>=0){[t.list[n],t.list[sel]]=[t.list[sel],t.list[n]];}
+   else {hint();return}
+  }else if(t.id==='web'){
+   if(Math.hypot(x-(level===0?166:77),y-(level===0?113:169))>80){hint();return}
+   webTravel=0
+  }else if(dist(x,y,p[k])>(t.r?44:38)){hint();return}
+  px=x;py=y;grip=true
+  if(typeof swish==='function')swish(t.id==='web'||t.id==='chips'?0:3)
+ }
+ function move(x,y){
+  if(!grip||step===2)return
+  const p=path(),t=curr()
+  if(t.id==='web'&&Math.hypot(x-(level===0?166:77),y-(level===0?113:169))<82){
+   webTravel+=Math.hypot(x-px,y-py)
+   if(webTravel>64){webTravel-=64;k=Math.min(k+1,p.length-1)}
+  }
+  if(!t.end){
+   const m=cap(Math.ceil(Math.hypot(x-px,y-py)/4),1,160)
+   for(let j=1;j<=m;j++){
+    if(k>=p.length-1)break
+    const X=px+(x-px)*j/m,Y=py+(y-py)*j/m
+    // Let a finger follow a larger or smaller arc than the drawn handwheel.
+    const off=t.r?Math.atan2(X-t.x,t.y-Y)-(k+1)*.46:0
+    const radius=t.r?Math.hypot(X-t.x,Y-t.y):0
+    if(t.r?radius>10&&radius<t.r+37&&Math.cos(off)>.955:dist(X,Y,p[k+1])<=27){
+     k++;if(t.id==='web'&&typeof swish==='function')swish(0)
+    }
+   }
+  }
+  px=x;py=y
+ }
+ function up(){
+  if(!grip)return
+  grip=false
+  const t=curr(),p=path()
+  if(t.end?dist(px,py,t.end)>47:k<p.length-1){hint();return}
+  const [a,b]=p[p.length-1]
+  for(let i=0;i<12;i++)fx.push([a,b,tick(),i*TAU/12])
+  n++;k=0;boost=0
+  if(n===t.list.length){step++;n=0}
+  if(typeof ping==='function')ping()
+ }
+ if(saved?.level===level&&saved.order&&step<2&&curr().end)curr().list=saved.order.map(p=>[p,curr().end])
+ function dump(){
+  const t=curr()
+  return {level,step,n,k,order:step<2&&t.end?t.list.map(p=>p[0]):null,tracks:step===2?[]:t.list.slice(n).map((p,i)=>p.slice(i===0?k:0))}
+ }
+ function draw(ctx){
+  ctx.save()
+  const a=curr(),id=a.id,p=step<2?path():null,z=tick(),wave=Math.sin(z*.105),hinting=z<boost
+  let r=perc()
+  if(p&&grip&&p.length===2){
+   const dx=p[1][0]-p[0][0],dy=p[1][1]-p[0][1]
+   r=Math.max(r,cap(((px-p[0][0])*dx+(py-p[0][1])*dy)/(dx*dx+dy*dy),0,1))
+  }
+  function at(x,y,fn,rot=0){
+   ctx.save();ctx.translate(x,y);ctx.rotate(rot);fn();ctx.restore()
+  }
+  function grad(x,y,w,h,...colors){
+   const g=ctx.createLinearGradient(x,y,x+w,y+h)
+   colors.forEach((v,i)=>g.addColorStop(i/(colors.length-1),v));return g
+  }
+  function poly(coords,col){
+   ctx.beginPath();for(let [x,y] of coords)ctx.lineTo(x,y)
+   ctx.closePath();ctx.fillStyle=col;ctx.fill()
+  }
+  function arc(x,y,r,from,to,w,col){
+   ctx.beginPath();ctx.arc(x,y,r,from,to);ctx.lineWidth=w;ctx.strokeStyle=col;ctx.lineCap='round';ctx.stroke()
+  }
+  function light(x,y,r=33){
+   let g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,'rgba(255,243,127,.9)');g.addColorStop(1,'rgba(255,220,88,0)');dot(x,y,r,g)
+  }
+  function rain(x,y,h){
+   for(let i=0;i<5;i++){
+    const b=y+((i*.21+z*.013)%1)*h
+    oval(x+Math.sin(i*8)*6,b,3,6,'#5ec6db');oval(x+Math.sin(i*8)*6-1,b-2,1.2,2.3,'white')
+   }
+  }
+  function barrel(x,y,tone){
+   at(x,y,()=>{
+    arc(0,-10,22,Math.PI,TAU,4,brown);arc(0,-11,22,Math.PI,TAU,2,van)
+    poly([[-27,-13],[27,-13],[21,23],[-21,23]],grad(-26,0,52,0,tone,'#c4f5ea',tone,'#1d726e'))
+    oval(0,22,21,6,tone);oval(0,-12,28,8,'#d0fff8');oval(0,-12,26,6,'#275961');oval(0,-10,21,4,'#54b0c8')
+    line(-13,1,-11,16,3,'#edfffa')
+   })
+  }
+  function steam(x,y){
+   for(let i=0;i<5;i++){
+    const phase=(i*.2+z*.009)%1
+    ctx.save();ctx.globalAlpha=.75*(1-phase);dot(x+Math.cos(i*7+phase*4)*11,y-phase*58,5+phase*17,'#fffde6');ctx.restore()
+   }
+  }
+  function pane(x,y,broken){
+   at(x,y,()=>{
+    box(-32,-29,64,58,6,broken?'#3f514fb4':grad(-28,-26,54,49,'#40767c','#9ed9f9','#e1fafe','#4887ac'))
+    if(broken){
+     for(let i=0;i<6;i++)at(0,0,()=>{line(0,0,11,-3,2,van);line(11,-3,27,3,2,van)},i*TAU/6)
+    }else{
+     line(-20,14,2,-16,5,'#f4ffff');line(-10,19,11,-11,2,'#f4ffff')
+    }
+   },.12)
+  }
+  function token(x,y){
+   at(x,y,()=>{
+    light(0,0,40);poly([[0,-27],[15,-9],[13,15],[0,23],[-13,14],[-17,-8]],'#63253a')
+    poly([[0,-26],[14,-9],[11,15],[0,21],[-11,14],[-15,-8]],grad(-12,0,24,0,'#ab4f9c','#fff4ac','#fcbf32'))
+    poly([[0,-26],[4,-4],[0,20],[-7,-6]],'#fffecc');star(10,-12,9,'white')
+   },.15)
+  }
+  function obj(x,y,i){
+   at(x,y,()=>{
+    if(id==='lid'){
+     oval(0,5,37,9,'#a14039');oval(0,1,35,10,grad(-34,0,68,0,'#ee7053','#ffceba','#cd453d'))
+     box(-5,-15,10,9,4,brown);oval(0,-15,10,5,gold)
+    }else if(id==='pail')barrel(0,0,'#47b6ad')
+    else if(id==='pane')pane(0,0,false)
+    else if(id==='linen'){
+     box(-30,-18,60,39,9,'#603f49');box(-30,-21,60,35,9,i===1?'#8ac8da':'#e3b9ec')
+     for(let x of [-20,16])line(x,-20,x,11,4,van)
+     for(let j=0;j<5;j++)dot(3+Math.cos(j*11)*11,Math.sin(j*7)*8,j+2,'#8f6347')
+     line(-23,8,22,8,3,'#aa91b2')
+    }else if(id==='paper'){
+     box(-20,-27,42,57,3,brown);box(-21,-29,42,56,3,van)
+     for(let j=0;j<6;j++)line(-13,-14+j*6,12-j%2*5,-14+j*6,1.4,'#994c2d')
+     star(9,-22,5,tea)
+    }else if(id==='leaf'){
+     poly([[-23,18],[-16,-6],[-4,-16],[20,-21],[19,-5],[11,9],[-5,19]],grad(-19,0,40,0,'#8b3216','#f49f2b'))
+     line(-28,24,14,-14,3,'#813816');line(-4,2,11,1,2,brown);line(-6,4,-8,-9,2,brown)
+    }else if(id==='can'){
+     arc(19,-1,16,-1.57,1.57,6,tea);line(-16,6,-43,-21,10,'#3f9e93')
+     oval(-43,-22,4,11,'#9f7843',-.7);barrel(0,0,'#3b9f87')
+    }else if(id==='prism')token(0,0)
+   },['paper','linen','leaf'].includes(id)?(i-1)*.32:0)
+  }
+  function crank(){
+   const {x,y,r:rad}=a,angle=r*4.14
+   const steel=id==='tap'||id==='port',sat=steel?'#28789a':id==='stove'?'#bd3e2c':'#a9561d',hi=steel?'#8de9eb':id==='stove'?'#ff9071':'#ffce6a'
+   at(x,y,()=>{
+    dot(0,4,rad+5,'#44211175');dot(0,0,rad+4,'#603223')
+    dot(0,0,rad+2,grad(0,-rad,0,2*rad,van,sat));dot(0,0,rad-4,'#442f27cb')
+    for(let j=0;j<6;j++)at(0,0,()=>{line(0,0,0,-rad,6,sat);line(0,0,0,-rad,2,hi)},j*TAU/6+angle)
+    dot(0,0,13,brown);dot(0,-1,11,grad(0,-10,0,20,van,hi,sat));line(-5,-2,5,-2,2,brown)
+    at(0,0,()=>{dot(0,-rad,10,sat);dot(0,-rad-2,8,hi)},angle)
+    arc(0,0,rad+5,-1.57,-1.57+angle,3,'#ffd56b')
+   })
+  }
+
+  if(id==='curtain'||id==='shade'){
+   const X=id==='shade'?42:58,Y=id==='shade'?51:36,W=id==='shade'?268:183-r*165,H=id==='shade'?146-r*128:132
+   box(0,0,382,382,0,'rgba(29,22,39,'+(.21*(1-r))+')')
+   let barEnd=X+(id==='shade'?268:182)
+   box(X+3,Y+2,W+2,H+7,4,'#42281036')
+   line(X-8,Y-6,barEnd+8,Y-6,5,brown);line(X-8,Y-7,barEnd+8,Y-7,2,gold)
+   for(const u of [X-9,barEnd+9]){dot(u,Y-6,6,brown);dot(u,Y-7,5,gold);dot(u-1,Y-9,2,van)}
+   for(let i=0;i<10;i++){
+    const w=W/10,x=X+w*i
+    const f=id==='shade'&&i%2
+    if(w>4){arc(x+w/2,Y-3,4,0,TAU,2.8,brown);arc(x+w/2,Y-4,4,0,TAU,1.5,gold)}
+    box(x,Y,w+1,H,2,grad(x,0,w,0,...(f?['#efba95','#fff3db','#e2b485']:['#963b30','#d66048','#fb996e','#c04730'])))
+    if(id==='curtain'){
+     for(let j=0;j<4;j++){
+      const ox=x+w*(j%2?.68:.31),oy=Y+22+j*26
+      if(w>9)star(ox,oy,2.5,'#ffe6ac9c')
+     }
+     box(x,Y,w+1,8,1,'#731f1755')
+     box(x,Y+H-15,w+1,3,1,'#ffd99baf')
+     box(x,Y+H-10,w+1,1,0,'#ffe4bba3')
+    }
+    oval(x+w/2,Y+H-2,w*.51,6,f?'#ffdcb5':'#c44832')
+   }
+   if(id==='curtain'){
+    box(X,Y+2,W,H,3,grad(0,Y,0,H,'rgba(87,17,15,.24)','rgba(255,216,122,.08)','rgba(119,36,14,.2)'))
+    const xx=230-160*r
+    box(xx-15,103,18,53,7,'#90412c');box(xx-14,104,16,50,6,grad(xx-14,0,16,0,'#bd6d1f',van,gold,'#bb5a11'))
+    line(xx,130,xx,157,2,van);oval(xx,158,4,7,gold)
+   }
+  }else if(id==='web'){
+   const x=level===0?166:77,y=level===0?113:169
+   ctx.save();ctx.globalAlpha=1-r;at(x,y,()=>{
+    for(let i=0;i<10;i++){
+     const a=TAU*i/10,b=a+TAU/10
+     line(0,0,Math.cos(a)*66,Math.sin(a)*56,1.6,'#fffbea')
+     for(let j=1;j<=4;j++){
+      ctx.beginPath();ctx.moveTo(Math.cos(a)*j*15,Math.sin(a)*j*13)
+      ctx.quadraticCurveTo(Math.cos(a+.31)*j*12,Math.sin(a+.31)*j*10,Math.cos(b)*j*15,Math.sin(b)*j*13)
+      ctx.strokeStyle='#fffeee';ctx.lineWidth=1.25;ctx.stroke()
+     }
+     dot(Math.cos(a)*60,Math.sin(a)*52,2.5,van)
+    }
+   });ctx.restore()
+   if(grip)toolIcon(0,px+15,py-22,1.1)
+  }else if(id==='stove'||id==='lid'){
+   steam(347,140)
+   if(id==='stove')for(let i=0;i<6;i++)oval(325+i*8,161,5,(8+Math.sin(z*.25+i)*4)*(1-r),i%2?'#ffc74b':'#f17c26')
+  }else if(id==='pail'||id==='pane'){
+   pane(194,62,true);rain(194,86,197)
+   if(id==='pane')barrel(194,302,'#47b6ad')
+   else oval(194,319,38,9,'#7ed8eab6')
+  }else if(id==='cord'){
+   box(0,0,382,382,0,'rgba(21,13,37,'+(.51*(1-r))+')')
+   line(117,46,117,132+r*119,2,van);light(117,51,70*r+5)
+   oval(117,132+r*119,10,16,gold)
+  }else if(id==='washer'){
+   for(let j=0;j<10;j++)at(277,244,()=>{dot(33,0,11,'#d7ffff90');dot(32,-4,3,'white')},j*TAU/10+r*7)
+  }else if(id==='chips'){
+   poly([[288,236],[351,235],[350,277],[289,275]],'#176675');line(336,256,367,231,11,tea)
+   for(let j=0;j<21;j++){
+    const x=Math.max(48+(j*69)%239,38+r*260)+Math.sin(j)*7,y=252+Math.cos(j*7)*13
+    arc(x,y,4+j%3,j,j+4.8,6,brown);arc(x,y-1,4+j%3,j,j+4.8,4,'#f7cc8b')
+   }
+   toolIcon(0,50+r*272,235,1.1)
+  }else if(id==='tap'||id==='plug'){
+   if(id==='tap')rain(189,154,40)
+   oval(209,195,119,13,'#6ecbd7ac')
+   for(let i=0;i<19;i++){let x=215+98*Math.sin(i*4),y=195+Math.cos(i)*6;dot(x,y,9,'#dcffffcc');dot(x-2,y-3,3,'white')}
+   if(id==='plug'){
+    const y=207-r*126
+    line(186,y,221,159,2,van);box(171,y-14,30,32,6,brown);oval(186,y-13,16,8,'#efbf7a');dot(186,y-14,6,'#874732')
+   }
+  }else if(id==='paper'||id==='book'){
+   const x=88,w=id==='paper'?1:1-2*r
+   box(x-63,161,65,73,4,'#602921');box(x-61,163,61,65,3,van)
+   box(x,161,Math.max(.5,69*w),73,5,'#693527')
+   if(w>=0)box(x,163,Math.max(.5,67*w),65,3,van)
+   else box(x+63*w,162,-63*w,70,5,'#bc4c31')
+   for(let j=0;j<8;j++){line(36,174+j*6,72,174+j*6,1.4,brown);if((id==='book'||n>0)&&w>0)line(88+9*w,174+j*6,88+(51-7*(j%3))*w,174+j*6,1.3,brown)}
+  }else if(id==='leaf'){
+   box(111,293,58,42,4,'#a25e24');box(113,292,53,42,3,'#e4a661');oval(140,296,28,7,brown)
+   for(let j=0;j<n;j++)at(128+j*12,293,()=>{ctx.scale(.5,.5);obj(0,0,j)})
+  }else if(id==='counter'){
+   const x=47+151*r
+   box(25,135,x-18,58,6,'#a1deff77');line(x,135,x,194,5,tea)
+   line(x-8,154,x-8,174,7,brown);line(x-8,154,x-8,174,3,van)
+   for(let j=0;j<3;j++)line(x-14-j*6,143,x-30-j*6,168,2,'#f5fffd')
+  }else if(id==='chart'){
+   box(57,231,26+222*r,61,3,'#dbb377')
+   for(let i=0;i<12*r;i++)dot(77+i*18,267+Math.sin(i*.9)*11,3,brown)
+   box(60+222*r,227,21,69,10,grad(60+222*r,0,21,0,brown,van,'#bf8252'))
+  }else if(id==='prism'||id==='beacon'){
+   if(id==='prism'){dot(341,56,29,'#3a1f42bb');if(n)token(341,60)}
+   else{
+    light(341,56,74)
+    at(341,56,()=>poly([[0,0],[-380,-48],[-380,48]],grad(0,0,-350,0,'#fff7adb5','#fffdd421')),-1.35+r*.92)
+   }
+  }
+  if(a.r)crank()
+  if(a.end){
+   const [tx,ty]=a.end
+   dot(tx,ty,29+wave*3,'#ffe69c47')
+   for(let i=0;i<10;i++)arc(tx,ty,29+wave*3,i*.628+z*.012,i*.628+.37+z*.012,2.7,van)
+   for(let j=a.list.length-1;j>=n;j--){
+    if(grip&&j===n)continue
+    const [x,y]=a.list[j][0];oval(x,y+20,27,9,'#31140b55');obj(x,y,j)
+   }
+   if(grip){obj(px,py,n);if(id==='can'&&dist(px,py,a.end)<56)rain(px-40,py-14,47)}
+  }
+  if(p&&k<p.length-1){
+   const [x,y]=p[k], [X,Y]=p[k+1],theta=Math.atan2(Y-y,X-x)
+   if(hinting||a.r||id==='web'){
+    for(let j=k+1;j<p.length;j++){
+     const b=p[j-1],v=p[j],count=Math.max(2,Math.round(dist(b[0],b[1],v)/10))
+     for(let q=0;q<count;q++){
+      const s=(q+(z%34)/34)/count
+      dot(b[0]+s*(v[0]-b[0]),b[1]+s*(v[1]-b[1]),2.5,van)
+     }
+    }
+   }
+   if(!grip||a.r||id==='web'){
+    const atX=x,atY=y
+    at(atX,atY,()=>{
+     dot(0,0,16+wave*2,'#ffe6a080');dot(0,0,13,van);dot(0,0,11,tea)
+     line(-5,0,5,0,2.5,van);line(0,-5,5,0,2.5,van);line(0,5,5,0,2.5,van)
+    },theta)
+   }
+   if(!a.end)star(...p[p.length-1],8+wave*2,van)
+  }
+  fx=fx.filter(([x,y,t,i])=>{
+   const q=(z-t)/26;if(q>=1)return false
+   star(x+Math.cos(i)*41*q,y+Math.sin(i)*36*q,8*(1-q),van);return true
+  })
+  ctx.restore()
+ }
+ return {draw,down,move,up,hint,progress,dump}
+}
+
+
+// Mark only targets the player can actually clean. Regenerate positions after a stroke.
+const stains=['#ffe580','#85f7fb','#ffacf1','#9cceff']
+let clusters=null,focusUntil=0
+function spotList(){
+ if(!clusters)clusters=tools.map(tool=>surface.targets(tool))
+ return clusters
+}
+function ringAt(x,y,r,color,width){
+ c.beginPath();c.arc(x,y,r,0,2*PI);c.lineWidth=width;c.strokeStyle=color;c.stroke()
+}
+function locator(){
+ const list=spotList(),selected=tools.indexOf(job.tool),targets=list[selected]
+ if(!targets.length)return
+ const full=!!wallet.scan
+ const tiny=surface.progress().ratio>.87||targets.every(a=>a.count<230)
+ const strong=tiny||time<focusUntil
+ if(full||tiny)surface.light(c,job.tool,full)
+ if(hand&&!full&&!tiny)return
+ const tick=Math.sin(time*.105)
+ c.save()
+ if(hand)c.globalAlpha=.64
+ const used=[]
+ for(let j=0;j<4;j++){
+ const i=(j+selected)%4,main=i===selected
+ if(!main&&!full)continue
+ for(let pt of list[i]){
+ const x=pt.x,y=pt.y
+ const snug=pt.count<160||tiny,colour=main?'#ffdc5a':stains[i],tone='#193536'
+ if(!main&&used.some(q=>Math.hypot(q[0]-x,q[1]-y)<32))continue
+ used.push([x,y])
+ if(snug||strong||full){
+ const r=(snug?14:20)+tick*2
+ ringAt(x,y,r,tone,3.6);ringAt(x,y,r,colour,2.1)
+ }
+ const dir=y<47?-1:1
+ const cy=y-dir*((snug||strong||full?30:22)+tick*2)
+ const cx=clamp(x,13,369)
+ if(full){
+ dot(cx,cy,11,tone);dot(cx,cy,9,colour);txt(i+1,cx,cy+.4,12,tone)
+ }else{
+ for(const [b,f] of [[7,tone],[4,'#ffe267']]){
+ line(cx-6,cy,cx,cy+dir*5,b,f);line(cx,cy+dir*5,cx+6,cy,b,f)
+ }
+ }
+ }
+ }
+ c.restore()
+}
+function switchScan(){
+ wallet.scan=!wallet.scan
+ if(wallet.scan)prepareHint()
+ ping();save()
+}
+function actionBanner(){
+ const list=spotList(),i=tools.indexOf(job.tool),n=list[i].length
+ if(wallet.scan)return '探照已开  ·  按数字匹配工具，金圈是当前目标'
+ if(job.rush)return '冲刺第 '+(job.clears+1)+' 间  ·  仅需清洁'
+ if(job.phase==='clean'&&n)return names[i]+'还可处理 '+n+' 处   ·   沿金色标记擦拭'
+ return '松开手指，继续下一步'
+}
+
+
+// One story object per room. The first spill must be cleared to reveal it.
+const souvenirs=[
+ ['贝壳','外婆总说，听得见海的地方就是家。'],
+ ['铜汤匙','木柄刻着两份糖，是给橘子的暗号。'],
+ ['压花','一朵蓝花，夹在外婆的画册里。'],
+ ['老钥匙','钥匙上的编号，正是修理铺的门牌。'],
+ ['纽扣','橘子追过的圆纽扣，缝在旧围裙上。'],
+ ['小齿轮','修好这颗齿轮，木马会再摇起来。'],
+ ['小黄鸭','浴缸里的船长从不害怕大浪。'],
+ ['书签','翻到海岛那页，找到了外婆的笔迹。'],
+ ['丝带','用它给码头的每束花都打一个结。'],
+ ['甜筒','夏天最后一辆冰车，停在了灯塔边。'],
+ ['罗盘','小小的指针，曾带一船人平安回家。'],
+ ['星星','夜空最亮的星，落在了回家的路上。']
+]
+function relic(i,x,y,size){
+ c.save();c.translate(x,y);c.scale(size,size)
+ const red='#dd5540',brown='#995336',yellow='#fbb935',milky='#fff6d9'
+ if(i===0){
+ for(let k=-3;k<=3;k++){
+ c.save();c.translate(0,13);c.rotate(k*.31)
+ oval(0,-14,5.8,15,k%2?'#ffd1ac':'#ff9982');line(0,-3,0,-23,1.5,'#fff2d9');c.restore()
+ }
+ dot(0,9,5,'#fffbed')
+ }else if(i===1){
+ c.rotate(.53);line(0,-4,0,17,7,brown);line(0,-4,0,14,4,'#ef9854')
+ oval(0,-9,10,13,'#ffcd74');oval(0,-9,8,10,brown);oval(-2,-11,3,6,'#ffd590')
+ }else if(i===2){
+ line(-6,16,3,-14,3,green);oval(3,7,5,10,'#63ac55',.9)
+ for(let k=0;k<6;k++)dot(2+9*Math.cos(k*PI/3),-6+9*Math.sin(k*PI/3),6,k%2?'#7394e3':'#8fcff4')
+ dot(2,-6,5,yellow)
+ }else if(i===3){
+ c.rotate(.7);line(0,-4,0,19,5,'#a96227');line(6,11,0,11,5,yellow);line(6,17,0,17,5,yellow)
+ line(-1,-4,-1,18,3,yellow);ringAt(0,-11,8,ink,7);ringAt(0,-11,8,yellow,5)
+ }else if(i===4||i===5){
+ if(i===5)for(let k=0;k<8;k++){c.rotate(PI/4);box(-4,-19,8,9,1,brown)}
+ dot(0,0,16,i===4?red:brown);ringAt(0,0,13,i===4?'#ff9773':yellow,3)
+ if(i===4){for(let a of [-4,4])for(let b of [-4,4])dot(a,b,2.5,milky)}
+ else dot(0,0,7,ink)
+ }else if(i===6){
+ oval(-2,6,16,10,yellow);dot(6,-6,10,'#ffdb42');dot(9,-8,1.9,ink);oval(16,-3,6,3,red);oval(-6,5,8,4,'#fff28b')
+ }else if(i===7){
+ c.rotate(.3);box(-11,-18,22,36,2,green);box(-8,-15,16,30,1,'#39aa93')
+ star(0,-3,9,milky);line(-6,11,6,11,2,yellow)
+ }else if(i===8){
+ for(let d of [-1,1]){line(0,0,9*d,15,6,red);oval(10*d,-3,10,8,red,d*-.3);oval(11*d,-5,6,3,'#ff9475')}
+ dot(0,0,6,yellow)
+ }else if(i===9){
+ for(let j=0;j<6;j++)box(j-8,j*3-1,16-2*j,4,1,j%2?'#b8722d':'#ffcb75')
+ dot(0,-7,12,'#ff9383');dot(1,-16,4,red);dot(-5,-9,3,milky)
+ }else if(i===10){
+ dot(0,0,19,brown);dot(0,0,16,yellow);dot(0,0,13,ink);line(0,0,7,-9,6,red);line(-7,9,0,0,6,milky);dot(0,0,3,yellow)
+ }else{star(0,0,21,yellow);star(0,0,13,milky);star(14,-13,7,'#ff9c3a')}
+ c.restore()
+}
+function collectible(){
+ return !job.rush&&!before&&!craft&&!incident&&!wallet.keeps.includes(job.level)&&surface.uncovered(0)
+}
+function located(x,y){
+ const p=job.patches[0]
+ return collectible()&&Math.hypot(x-p.x,y-p.y)<24
+}
+function takeRelic(){
+ if(!collectible())return
+ const p=job.patches[0]
+ wallet.keeps.push(job.level);wallet.coins+=15
+ for(let k=0;k<13;k++)particle(p.x,p.y,4)
+ ping(true);say('找回「'+souvenirs[job.level][0]+'」  +15 金币');save()
+}
+function drawFind(){
+ if(!collectible())return
+ const {x,y}=job.patches[0],dy=Math.sin(time*.075)*2
+ c.save()
+ if(hand&&job.phase==='clean')c.globalAlpha=.48
+ oval(x,y+16,16,4,'#25180c44');dot(x,y+dy,18,'#fff4cfef');ringAt(x,y+dy,18,gold,2)
+ relic(job.level,x,y+dy,.72);star(x+13,y-15,6+dy,'white');c.restore()
+}
+let bookIndex=0
+function bookUI(){
+ popup('外婆的纪念册')
+ txt('已找回 '+wallet.keeps.length+' / 12   ·   每件奖励 15 金币',200,137,15,green)
+ for(let i=0;i<12;i++){
+ const x=77+123*(i%3),y=199+100*Math.floor(i/3),yes=wallet.keeps.includes(i)
+ box(x-53,y-34,106,90,17,i===bookIndex?'#b8e3c9':'#f2e5c8')
+ if(yes)relic(i,x,y,1.25)
+ else{dot(x,y,22,'#d6c3a2');txt('?',x,y,22,cream)}
+ txt(yes?souvenirs[i][0]:scenes[i][0],x,y+37,14)
+ }
+ txt(scenes[bookIndex][0],200,591,18,green)
+ txt(wallet.keeps.includes(bookIndex)?souvenirs[bookIndex][1]:'清理污渍后，点金圈里的小物件。',200,628,15)
+ pill(39,665,322,57,'返回地图')
+}
+function tapBook(x,y){
+ if(y>=655||y<120){mode='map';return}
+ if(y>156&&y<560){bookIndex=clamp(Math.floor((x-15)/123),0,2)+clamp(Math.floor((y-160)/100),0,3)*3;ping()}
+}
+let furnishings=null
+function layout(){
+ if(!job.layout?.length){
+ const [x,y]=scenes[job.level][5]
+ job.layout=[{id:job.options[job.selected],x,y}]
+ }
+ return job.layout
+}
+function hasWish(){
+ return job.layout?.length?job.layout.some(a=>a.id===job.options[job.wish]):job.selected===job.wish
+}
+function pickFurniture(x,y,index=-1){
+ const rows=layout()
+ const item=index<0?rows.slice().reverse().find(a=>Math.hypot(a.x-x,a.y-y)<27):rows.find(a=>a.id===job.options[index])
+ if(index<0&&!item)return false
+ hand={x,y,ox:x,oy:y,id:index<0?item.id:job.options[index],item,fromTray:index>=0,furniture:true}
+ return true
+}
+function moveFurniture(x,y){
+ if(Math.hypot(x-hand.ox,y-hand.oy)>7)hand.moved=true
+ hand.x=x;hand.y=y
+}
+function dropFurniture(){
+ const {x,y,id,item,moved,fromTray}=hand,rows=layout()
+ hand=null
+ if(!moved&&!fromTray){
+ job.selected=job.options.indexOf(id);animateGift(item);save();return
+ }
+ const old=rows.find(a=>a.id===job.options[job.selected])||rows[0]
+ if(moved&&(x<0||x>382||y<0||y>382)){
+ if(!fromTray&&rows.length>1){rows.splice(rows.indexOf(item),1);job.selected=job.options.indexOf(rows[0].id);ping();save()}
+ return
+ }
+ const dest=item||(!moved||rows.length===3?old:{})
+ if(moved){
+ let px=clamp(x,26,356),py=clamp(y,30,352)
+ if(rows.some(o=>o!==dest&&Math.hypot(o.x-px,o.y-py)<43)||Math.hypot(scenes[job.level][4][0]-px,scenes[job.level][4][1]-py)<36||located(px,py)){
+ say('这里有东西啦，换个位置吧');return
+ }
+ dest.x=px;dest.y=py
+ }
+ dest.id=id
+ if(!rows.includes(dest))rows.push(dest)
+ job.selected=job.options.indexOf(id)
+ animateGift(dest);save()
+}
+function animateGift(item){
+ furnishings={id:item.id,start:time}
+ for(let i=0;i<12;i++)particle(item.x,item.y-15,i%2?4:1)
+ ping(item.id===4)
+}
+function drawDecor(){
+ const rows=layout()
+ for(const o of rows){
+ if(hand?.furniture&&hand.moved&&hand.item===o)continue
+ const selected=job.phase==='decor'&&job.options[job.selected]===o.id
+ let u=furnishings?.id===o.id?time-furnishings.start:1000
+ let a=u<40?Math.sin(u*.28)*(1-u/40):0
+ if(o.id===1||o.id===6){
+ const g=c.createRadialGradient(o.x,o.y,1,o.x,o.y,64)
+ g.addColorStop(0,'#fff198aa');g.addColorStop(1,'rgba(255,183,80,0)');dot(o.x,o.y,64,g)
+ }
+ oval(o.x,o.y+21,25,6,'#30161255')
+ if(selected)oval(o.x,o.y+20,23,4,'#fff6ab')
+ gift(o.id,o.x,o.y-6*a,.82+.12*a)
+ }
+ if(hand?.furniture&&hand.moved){
+ gift(hand.id,clamp(hand.x,5,377),clamp(hand.y,5,377),1)
+ }
+}
+
+
 let lastTick=0
+let incident=null
 function timed(){return !job.rush&&(job.phase==='clean'||job.phase==='craft')}
 function arm(){
  lastTick=Date.now()
@@ -655,7 +1286,7 @@ function penalty(){
  job.mistakes++;job.left-=3000;say('操作失误  −3 秒');deadline()
 }
 function retry(){
- const j={...job,phase:'clean',step:0,surface:'',craft:null,left:null,running:false,strokes:0,paid:0,boost:false,extra:false,rescue:false,tool:'broom'}
+ const j={...job,prepared:true,phase:'clean',step:0,surface:'',craft:null,left:null,running:false,strokes:0,paid:0,boost:false,extra:false,rescue:false,tool:'broom'}
  enter(active,j)
 }
 function offer(){
@@ -668,6 +1299,7 @@ function dayKey(){const d=new Date();return d.getFullYear()*10000+(d.getMonth()+
 let db,legacy,storageError=false
 try{db=JSON.parse(readKey(key)||'null');if(!db)legacy=JSON.parse(readKey('tideHouse_v2')||'null')}catch(e){storageError=true}
 let wallet=Object.assign({coins:0,brush:0,soap:0,spray:0,wiper:0,total:0,order:0,lastAd:0,stars:{},garden:0,choice:[],daily:0,streak:0,found:[],stamp:0,solo:0},db?db.wallet:legacy?legacy.wallet:{})
+wallet.keeps=wallet.keeps||[]
 let active=db?db.active:'s0',runs=db?db.runs:{},job,surface,craft,parts=[],hintPos=null,page=0
 muted=!!(db?db.muted:legacy&&legacy.muted)
 const buildNames=['铺好栈桥','搭建修理铺','栽下椰树','修筑灯塔','点亮塔灯','升起彩旗']
@@ -690,7 +1322,7 @@ function makeRun(level,num=0,day=0,replay=false){
  if(special)while(crafts.length<(difficulty<2?1:difficulty<4?2:3))crafts.push(pool.splice(Math.floor(rng()*pool.length),1)[0])
  let options=[0,1,2,3]
  for(let i=0;i<Math.min(wallet.garden,4);i++)options[(level+num+i)%4]=i+4
- return {level,num,day,seed,patches,crafts,difficulty,options,phase:'clean',tool:patches.some(p=>p.kind==='dust')?'broom':patches.some(p=>['mud','grease'].includes(p.kind))?'spray':'scrub',step:0,selected:0,wish:Math.floor(rng()*4),strokes:0,limit:patches.length*4+4,paid:0,boost:false,double:false,cat:false}
+ return {level,num,day,seed,patches,crafts,difficulty,options,phase:'incident',tool:patches.some(p=>p.kind==='dust')?'broom':patches.some(p=>['mud','grease'].includes(p.kind))?'spray':'scrub',step:0,selected:0,wish:Math.floor(rng()*4),strokes:0,limit:patches.length*4+4,paid:0,boost:false,double:false,cat:false}
 }
 if(legacy){
  for(let i=0;i<4;i++){
@@ -703,6 +1335,7 @@ if(legacy){
 }
 function save(){
  if(!job||storageError)return
+ if(incident)job.incident=incident.dump()
  if(surface)job.surface=surface.dump()
  if(craft)job.craft=craft.dump()
  try{
@@ -717,7 +1350,10 @@ function enter(k,run){
  if(job)save()
  if(run)runs[k]=run
  active=k;job=runs[k]||(runs[k]=makeRun(0))
- if(k==="s0"&&!job.surface&&!job.strokes&&job.phase==="clean")job.patches=makeRun(0).patches
+ if(!job.rush&&job.phase==='clean'&&!job.running&&!job.surface&&!job.strokes&&!job.prepared)job.phase='incident'
+ incident=job.phase==='incident'?makeIncident({level:job.level,seed:job.seed,saved:job.incident}):null
+ clusters=null;focusUntil=0;furnishings=null
+ if(k==="s0" &&!job.surface&&!job.strokes&&job.phase==="clean")job.patches=makeRun(0).patches
  surface=makeSurface({seed:job.seed,patches:job.patches,saved:job.surface})
  setupCraft();hand=null;before=false;mode='play';parts=[];hintPos=null;arm()
  if(!legacy)tip=''
@@ -748,14 +1384,14 @@ function next(){
 function payout(){
  if(job.phase!=='decor')return
  job.phase='done'
- job.stars=1+Number(job.wish===job.selected)+Number(job.strokes<=job.limit)
+ job.stars=1+Number(hasWish())+Number(job.strokes<=job.limit)
  let first=!wallet.stars[job.level]&&!job.num&&!job.day
  if(!job.num&&!job.day)wallet.stars[job.level]=Math.max(job.stars,wallet.stars[job.level]||0)
  const dailyBonus=job.day&&job.day!==wallet.daily?80:0
  if(job.day)wallet.daily=job.day
  job.paid=22+job.crafts.length*12+job.stars*10+(first?20:0)+dailyBonus+wallet.garden*3
  wallet.coins+=job.paid;wallet.total++;wallet.solo+=job.stars===3?1:0
- if(!wallet.choice.includes(job.options[job.selected]))wallet.choice.push(job.options[job.selected])
+ for(const {id} of layout())if(!wallet.choice.includes(id))wallet.choice.push(id)
  save();ping(true)
  for(let i=0;i<38;i++)particle(32+Math.random()*318,120+Math.random()*192,4)
  if(available('interstitial')&&wallet.total>=2&&Date.now()-started>=60000&&Date.now()-wallet.lastAd>=60000)requestAd('interstitial')
@@ -771,10 +1407,15 @@ function prepareHint(){
  if(job.phase==='craft'){craft.hint();return}
  const p=surface.progress()
  if(!p.remaining[job.tool])job.tool=bestTool()
- hintPos=surface.hint(job.tool)
- if(hintPos)hintPos.end=time+170
+ focusUntil=time+110
 }
 function advance(){
+ if(incident){
+ if(!incident.progress().done)return
+ job.incident=null;job.prepared=true;incident=null;job.phase='clean';job.running=false
+ arm();job.tool=bestTool();prepareHint();save();ping(true)
+ return
+ }
  if(job.phase==='clean'){
  if(!surface.progress().done)return
  if(job.rush){winRushWave();return}
@@ -965,7 +1606,7 @@ function launchRush(){
  enter('rush',r);clockAt=Date.now();prepareHint()
 }
 function setupRush(r,home,ms,clears){
- Object.assign(r,{home,ms,clears,crafts:[],day:0,num:0,rush:true})
+ Object.assign(r,{phase:'clean',home,ms,clears,crafts:[],day:0,num:0,rush:true})
  const kinds=[['dust'],['water'],['mud'],['paint','dust'],['grease','water'],['mud','dust','paint'],['grease','dust','water','paint']]
  let group=kinds[Math.min(clears,kinds.length-1)]
  r.patches=r.patches.slice(0,Math.min(r.patches.length,2+Math.floor(clears/2)))
@@ -1027,27 +1668,21 @@ function header(){
  txt(job.rush?Math.ceil(job.ms/1000)+'s':wallet.coins+'',349,43,wallet.coins>9999?13:17,'#80431c')
  txt(job.rush?'倒计时':'工具铺 · 小岛',341,77,12,green)
  const p=job.phase==='clean'?surface.progress().ratio:job.phase==='craft'?1+job.step+craft.progress().ratio:job.phase==='decor'?1+job.crafts.length:2+job.crafts.length
- ribbon(27,90,job.rush?job.ms/90000:p/(job.crafts.length+2))
+ ribbon(27,90,job.rush?job.ms/90000:((incident?incident.progress().ratio:1+p)/(job.crafts.length+3)))
 }
 function drawRoom(){
  c.save();c.translate(9,104);box(0,0,382,382,22);c.clip()
  art(job.level,0,0,382)
- if(job.phase==='clean'||before){
+ if(job.phase==='clean'||before||incident){
  surface.draw(c,before)
- if(!before&&hintPos&&hintPos.end>time){
- let {x,y}=hintPos
- let r=22+Math.sin(time*.12)*4
- c.beginPath();c.arc(x,y,r,0,2*PI);c.lineWidth=4;c.strokeStyle='#186858';c.stroke()
- c.lineWidth=2;c.strokeStyle='white';c.stroke()
- star(x,y,9,'#fffca7')
- }
+ if(incident)incident.draw(c)
+ else if(!before)locator()
  }else if(craft)craft.draw(c)
  else{
- const [x,y]=scenes[job.level][5]
- oval(x,y+24,28,6,'#30161266')
- gift(job.options[job.selected],x,y,.91)
+ drawDecor()
  for(let i=0;i<7;i++)star(28+i*53,36+(i*71)%303,3.5+3*Math.sin(time/17+i),cream)
  }
+ drawFind()
  for(let p of parts){
  c.globalAlpha=p.life
  if(p.i===4)star(p.x,p.y,p.r,cream)
@@ -1068,18 +1703,34 @@ function actionCard(i,active,enabled,title,render,want){
  txt(title,x+43,667,15,active?green:ink)
  c.restore()
  if(want){dot(x+73,600,11,'#f4824c');star(x+73,600,8,paper)}
- else if(enabled&&job.phase==='clean')dot(x+73,601,5,active?green:'#e68e42')
+ else if(enabled&&job.phase==='clean'){
+ dot(x+73,601,10,active?green:'#995331')
+ txt(wallet.scan?i+1:spotList()[i].length,x+73,601,12,cream)
+ }
 }
 function toolbar(){
  let s=scenes[job.level]
- if(job.phase==='clean'){
+ if(incident){
+ const a=incident.progress()
+ txt(job.day?'今日特派  ·  +80 金币':job.num?'委托 '+job.num+'  ·  开工准备':s[1],200,511,15)
+ txt(a.help,200,551,a.help.length>17?17:19,green)
+ for(let i=0;i<2;i++){
+ const x=19+i*185,hot=a.step===i
+ box(x,582,177,71,17,hot?'#bcecd5':'#efe7d4')
+ dot(x+25,617,15,hot?green:'#ad9670')
+ txt(i<a.step?'✓':i+1,x+25,617,16,cream)
+ txt(a.steps[i],x+106,616,16,hot?green:ink)
+ }
+ txt('准备不限时  ·  第一笔清洁开始计时',200,679,14,ink)
+ pill(25,709,350,54,'显示操作路线')
+ }else if(job.phase==='clean'){
  const p=surface.progress(),i=tools.indexOf(job.tool)
- txt((job.rush?'冲刺第 '+(job.clears+1)+' 间  ·  仅需清洁':!job.num&&!job.day?s[1]:job.day?'今日特派 · 完成整单额外赚 80 金币':'第 '+job.num+' 单  ·  '+job.crafts.map(v=>craftName[v]).join(' + ')),200,511,15)
+ txt(actionBanner(),200,511,15)
  txt(p.remaining[job.tool]?['扫去灰尘','喷湿泥渍和油污','擦掉泡沫和颜料','刮净蓝色水痕'][i]:'切换至'+names[tools.indexOf(bestTool())],157,548,22,green)
  txt(Math.floor(p.ratio*100)+'%',344,548,21,rust)
  txt(job.rush?'当前奖金 '+job.clears*16+' 金币':'笔数 '+job.strokes+'/'+job.limit+'  ·  无效操作扣 3 秒',200,573,12,'#816341')
  for(let j=0;j<4;j++)actionCard(j,i===j,p.remaining[tools[j]]>0,names[j],(x,y)=>toolIcon(j,x,y,.92))
- pill(17,710,87,56,'提示','#f4e6c9',ink)
+ pill(17,710,87,56,wallet.scan?'关探照':'探照',wallet.scan?gold:'#f4e6c9',ink)
  pill(112,710,78,56,job.rush?'暂停':'手册','#f4e6c9',ink)
  if(job.rush)pill(198,710,185,56,'剩余 '+Math.ceil(job.ms/1000)+' 秒',job.ms<15000?rust:green)
  else if(offer())pill(198,710,185,56,adLabel(offer())+(offer()==='extra'?' · 补时 12 秒':' · 强力清洁'),green,cream,15)
@@ -1093,15 +1744,15 @@ function toolbar(){
  txt('操作失误扣 3 秒，完成后自动继续',200,674,14)
  pill(22,702,141,56,'操作提示','#efdfc2',ink);if(offer())pill(178,702,202,56,adLabel('extra')+' · 补时 12 秒');else txt('还剩 '+Math.ceil(job.left/1000)+' 秒',270,730,17,green)
  }else if(job.phase==='decor'){
- txt('给小屋添件摆设',200,520,23)
- txt('心愿是「'+decor[job.options[job.wish]]+'」  ·  满足心愿多一星',200,559,16,green)
+ txt('点选替换，拖入房间可摆三件',200,516,19)
+ txt('心愿「'+decor[job.options[job.wish]]+'」  ·  '+(hasWish()?'已满足 ★':'满足多一星')+'  ·  拖出移除',200,554,15,green)
  for(let j=0;j<4;j++)actionCard(j,job.selected===j,true,decor[job.options[j]],(x,y)=>gift(job.options[j],x,y,.85),j===job.wish)
  pill(28,708,344,55,'完成改造')
  }else{
  txt(job.day?'今日的特别委托完成啦！':job.num?'委托完成，下一位客人正在等你。':s[2],200,513,16)
  for(let i=0;i<3;i++)star(113+i*37,554,17,i<job.stars?gold:'#dccdb1')
  coin(251,554);txt('+'+job.paid*(job.double?2:1),298,555,20,rust)
- txt('清洁完成  ·  '+(job.strokes<=job.limit?'手法利落':'超过目标笔数')+'  ·  '+(job.selected===job.wish?'心愿达成':'自由搭配'),200,592,14,green)
+ txt('清洁完成  ·  '+(job.strokes<=job.limit?'手法利落':'超过目标笔数')+'  ·  '+(hasWish()?'心愿达成':'自由搭配'),200,592,14,green)
  if(job.paid&&!job.double&&available('double'))pill(39,620,322,49,adLabel('double')+' · 额外领取 '+job.paid+' 金币',gold,ink)
  else txt(job.double?'已领取双倍奖励':'点点房间里的猫咪',200,645,16,green)
  pill(16,700,125,56,before?'看改造后':'看改造前','#f4e6c9',ink)
@@ -1116,7 +1767,7 @@ function popup(title){
 function mapUI(){
  popup('潮汐小屋')
  pill(25,67,66,35,muted?'静音':'音效','#efe1c5',ink,13)
- txt(chapters[page]+'    ·    '+starTotal()+' / 36 星',200,137,16,green)
+ txt(chapters[page]+'  ·  '+starTotal()+'/36 星',124,137,15,green);pill(234,117,139,36,'纪念册 '+wallet.keeps.length+'/12','#ffe0a3',ink,15)
  for(let j=0;j<4;j++){
  let i=page*4+j,x=26+j%2*178,y=166+Math.floor(j/2)*202
  let open=i===0||wallet.stars[i-1]||runs['s'+i]
@@ -1161,10 +1812,10 @@ function guideUI(){
  const rows=[['积灰','扫帚'],['泥渍','喷雾 → 海绵'],['油污','喷雾 → 海绵 → 刮水器'],['颜料','海绵 → 刮水器'],['积水','刮水器']]
  rows.forEach(([a,b],i)=>{let y=165+i*67
  dot(50,y,16,['#a3968a','#7a482d','#df871e','#8651d4','#60cfe9'][i]);txt(a,103,y,17);txt(b,252,y,15,green)})
- txt('长划分段计笔。无效操作扣 3 秒。',200,513,15)
+ txt('金标指向脏污，探照能看见所有剩余位置。',200,497,14);txt('长划分段计笔，无效操作扣 3 秒。',200,525,14)
  txt('清洁、满足心愿、控制笔数各得一星。',200,550,15)
  txt('装饰或完工时点猫咪，每间首次奖励 25 金币。',200,587,14)
- txt('点顶部金币升级工具，或为小岛添新建筑。',200,624,15)
+ txt('点击清洁后露出的金圈物件，收入纪念册。',200,624,15)
  pill(40,674,320,55,'继续清洁')
 }
 function failedUI(){
@@ -1214,11 +1865,12 @@ function draw(){
  if(ad&&!ad.native)adUI()
  else if(mode==='failed')failedUI()
  else if(mode.startsWith('rush'))rushDialog()
+ else if(mode==='book')bookUI()
  else if(mode==='map')mapUI()
  else if(mode==='guide')guideUI()
  else if(mode!=='play')shopUI()
  if(tip&&Date.now()<until){
- let y=mode==='play'?435:608
+ let y=mode==='play'?112:608
  box(38,y,324,40,17,'#143738eb');txt(tip,200,y+21,15,cream)
  }
  if(storageError)txt('无法存档',200,12,12,rust)
@@ -1230,6 +1882,7 @@ function coords(X,Y){
  return [(X-x0)/scale,(Y-y0)/scale]
 }
 function tapModal(x,y){
+ if(mode==='book')return tapBook(x,y)
  if(mode.startsWith('rush'))return tapRush(x,y)
  if(ad&&!ad.native){
  if(ad.type==='interstitial'){if(y>410&&y<550)ad.finish(false);return}
@@ -1245,6 +1898,7 @@ function tapModal(x,y){
  }
  if((y<115&&x>326)||y<40||y>758||x<5||x>395){mode='play';return}
  if(mode==='map'){
+ if(y>113&&y<158&&x>223){bookIndex=wallet.keeps[wallet.keeps.length-1]??job.level;mode='book';return}
  if(y<110&&x<95){muted=!muted;ping()}
  if(y>=166&&y<563){let j=(y>=368?2:0)+(x>201?1:0);story(page*4+j)}
  if(y>565&&y<622)page=clamp(Math.floor((x-22)/117),0,2)
@@ -1267,7 +1921,7 @@ function tapModal(x,y){
 function wash(x,y){
  if(x<0||y<0||x>382||y>382)return
  if(surface.stroke(x,y,job.tool,radius())){
- hintPos=null;hand.good=true
+ clusters=null;hand.good=true
  if(!hand.counted){job.strokes++;hand.counted=true}
  swish(tools.indexOf(job.tool))
  if(Math.random()<.45)particle(x,y,tools.indexOf(job.tool))
@@ -1291,8 +1945,11 @@ function down(X,Y){
  if(x<0||x>400||y>=790)return
  if(y>=104&&y<=486&&x>=9&&x<=391){
  const a=x-9,b=y-104
+ if(incident){hand={x:a,y:b};incident.down(a,b);return}
+ if(located(a,b)&&job.phase!=='clean'){takeRelic();return}
+ if(job.phase==='decor'&&pickFurniture(a,b))return
  if(job.phase==='clean'||craft){
- job.running=true;hand={x:a,y:b,progress:craft?.progress().ratio,travel:0}
+ job.running=true;hand={x:a,y:b,relic:located(a,b),progress:craft?.progress().ratio,travel:0}
  if(craft)craft.down(a,b)
  else wash(a,b)
  }else if(!before){
@@ -1306,6 +1963,7 @@ function down(X,Y){
  return
  }
  let i=clamp(Math.floor((x-12)/94),0,3)
+ if(incident){if(y>695)incident.hint();return}
  if(job.phase==='clean'){
  if(y>=578&&y<=697){
  if(surface.progress().remaining[tools[i]]){job.tool=tools[i];ping();prepareHint()}
@@ -1313,7 +1971,7 @@ function down(X,Y){
  save()
  }
  if(y>=704&&y<=775){
- if(x<=108)prepareHint()
+ if(x<=108)switchScan()
  else if(job.rush)mode='rushPause'
  else if(x<195)mode='guide'
  else if(offer())requestAd(offer())
@@ -1321,7 +1979,7 @@ function down(X,Y){
  }
  }else if(craft){if(y>685){if(x>178&&offer())requestAd(offer());else craft.hint()}}
  else if(job.phase==='decor'){
- if(y>=580&&y<=697){job.selected=i;ping();save()}
+ if(y>=580&&y<=697){pickFurniture(x-9,y-104,i);return}
  if(y>701&&y<770)payout()
  }else{
  if(y>=614&&y<=680&&x>=35&&x<=366&&!job.double&&job.paid&&available('double'))requestAd('double')
@@ -1331,9 +1989,10 @@ function down(X,Y){
 }
 function move(X,Y){
  if(!hand)return
- let [x,y]=coords(X,Y);x=clamp(x-9,0,382);y=clamp(y-104,0,382)
+ let [x,y]=coords(X,Y);if(hand.furniture){moveFurniture(x-9,y-104);return}x=clamp(x-9,0,382);y=clamp(y-104,0,382)
  let dx=x-hand.x,dy=y-hand.y,n=Math.ceil(Math.hypot(dx,dy)/5)
- if(craft){
+ if(incident)incident.move(x,y)
+ else if(craft){
  craft.move(x,y)
  if(n>0&&job.crafts[job.step]==='glass')swish(3)
  }
@@ -1346,13 +2005,16 @@ function move(X,Y){
 }
 function up(){
  if(!hand)return
+ if(hand.furniture){dropFurniture();return}
+ if(incident){incident.up();hand=null;advance();save();return}
+ if(hand.relic&&!hand.good&&located(hand.x,hand.y)){hand=null;takeRelic();return}
  if(job.rush){updateClock();if(!hand)return}
  if(craft){craft.up();if(hand.progress===craft.progress().ratio)penalty()}
  else if(!hand.good&&timed()){prepareHint();penalty()}
  else if(!surface.progress().done){
  if(!surface.progress().remaining[job.tool]){
- job.tool=bestTool();prepareHint();say('已换上'+names[tools.indexOf(job.tool)]);ping(true)
- }else if(!hand.good){prepareHint();say('对准闪光处使用'+names[tools.indexOf(job.tool)])}
+ job.tool=bestTool();prepareHint();ping(true)
+ }else if(!hand.good){prepareHint();say('对准金色标记使用'+names[tools.indexOf(job.tool)])}
  }
  hand=null;advance();save()
 }
